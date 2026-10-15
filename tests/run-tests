@@ -1,0 +1,594 @@
+#!/usr/bin/env bash
+#
+# End-to-end tests for lrcs.  The "remote host" is a local directory:
+# tests/fake-ssh replaces ssh(1), so rsync and latexmk run on this machine.
+# Needs rsync, latexmk, pdflatex and xelatex.  Arguments name the tests to
+# run; without any, all of them run.
+#
+# Copyright (C) 2026 mb6ockatf
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+set -o nounset -o pipefail
+
+tests_dir=$(cd "${0%/*}" && pwd -P)
+lrcs=$tests_dir/../lrcs
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/lrcs-tests.XXXXXX") || exit 1
+trap 'rm -rf -- "$work"' EXIT
+
+export LRCS_TEST_REMOTE_HOME=$work/remote
+export LRCS_SSH=$tests_dir/fake-ssh
+export LRCS_HOST=fakehost
+export XDG_CONFIG_HOME=$work/config
+export XDG_RUNTIME_DIR=$work
+export XDG_CACHE_HOME=$work/cache
+unset LRCS_REMOTE_DIR LRCS_ENGINE LRCS_MAIN LRCS_LATEXMK_OPTS
+
+mkdir -p "$LRCS_TEST_REMOTE_HOME" "$XDG_CONFIG_HOME"
+
+passed=0 failed=0
+current=
+
+pass() { passed=$((passed + 1)); printf 'ok   %s\n' "$current"; }
+fail() { failed=$((failed + 1)); printf 'FAIL %s: %s\n' "$current" "$*"; }
+
+# Run lrcs quietly; its output goes to $work/output for inspection.
+run() {
+	"$lrcs" "$@" >"$work/output" 2>&1
+}
+
+expect_status() {
+	local want=$1 got
+	shift
+	run "$@"
+	got=$?
+	if ((got != want)); then
+		fail "lrcs $* exited $got, expected $want"
+		sed 's/^/     | /' "$work/output" | tail -n 15
+		return 1
+	fi
+}
+
+new_project() {
+	project="$work/projects/my 'proj $1"
+	mkdir -p "$project"
+}
+
+write_doc() {
+	local file=$1 body=${2:-Hello.}
+	mkdir -p "$(dirname "$file")"
+	cat >"$file" <<EOF
+\\documentclass{article}
+\\begin{document}
+$body
+\\end{document}
+EOF
+}
+
+remote_dir_of() {
+	local name
+	name=$(printf '%s' "${1##*/}" | tr -c 'A-Za-z0-9._-' '_')
+	printf '%s/.cache/lrcs/%s-' "$LRCS_TEST_REMOTE_HOME" "$name"
+	printf '%s' "$1" | sha256sum | cut -c1-12
+}
+
+test_build_basic() {
+	new_project basic
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 build || return
+	[[ -s main.pdf ]] || { fail "no main.pdf"; return; }
+	[[ -s main.log ]] || { fail "no main.log"; return; }
+	head -n 1 main.log | grep -q pdfTeX || { fail "main.pdf not made by pdfTeX"; return; }
+	pass
+}
+
+test_synctex_paths_are_local() {
+	new_project synctex
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	[[ -s main.synctex.gz ]] || { fail "no main.synctex.gz"; return; }
+	gzip -dc main.synctex.gz | grep -q -F "Input:1:$project/" ||
+		{ fail "SyncTeX input path not rewritten to $project"; return; }
+	if gzip -dc main.synctex.gz | grep -q -F "$(remote_dir_of "$project")/src/"; then
+		fail "SyncTeX still mentions the remote source directory"
+		return
+	fi
+	synctex edit -o 1:150:135:main.pdf | grep -q -F -x "Input:$project/main.tex" ||
+		{ fail "inverse search does not lead to $project/main.tex"; return; }
+	pass
+}
+
+test_include_in_subdirectory() {
+	new_project include
+	cat >"$project/main.tex" <<'EOF'
+\documentclass{article}
+\begin{document}
+\include{chapters/one}
+\end{document}
+EOF
+	mkdir -p "$project/chapters"
+	printf 'Chapter one.\n' >"$project/chapters/one.tex"
+	cd "$project" || return
+	expect_status 0 main.tex || return
+	[[ -s main.pdf ]] || { fail "no main.pdf"; return; }
+	pass
+}
+
+test_rebuild_and_delete() {
+	new_project rebuild
+	write_doc "$project/main.tex" '\input{part}'
+	printf 'Part.\n' >"$project/part.tex"
+	printf 'junk\n' >"$project/unused.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	rm unused.tex
+	expect_status 0 || return
+	local remote
+	remote=$(remote_dir_of "$project")
+	[[ -f $remote/src/part.tex ]] || { fail "part.tex not uploaded"; return; }
+	[[ ! -e $remote/src/unused.tex ]] || { fail "deleted file still on remote"; return; }
+	[[ ! -e $remote/src/main.pdf ]] || { fail "output PDF was uploaded"; return; }
+	[[ -f $remote/build/main.aux ]] || { fail "build directory not kept"; return; }
+	pass
+}
+
+mirror_dir_of() {
+	local remote
+	remote=$(remote_dir_of "$1")
+	printf '%s/lrcs/%s/mirror' "$XDG_CACHE_HOME" "${remote##*/}"
+}
+
+test_incremental_sync_matches_mirror() {
+	new_project incremental
+	write_doc "$project/main.tex" '\input{a}\input{sub/b}'
+	mkdir -p "$project/sub"
+	printf 'A.\n' >"$project/a.tex"
+	printf 'B.\n' >"$project/sub/b.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	printf 'A changed.\n' >"$project/a.tex"
+	rm -r "$project/sub"
+	write_doc "$project/main.tex" '\input{a}\input{c}'
+	printf 'C.\n' >"$project/c.tex"
+	expect_status 0 || return
+	grep -q 'sending everything' "$work/output" &&
+		{ fail "incremental build fell back to a full upload"; return; }
+	local remote
+	remote=$(remote_dir_of "$project")
+	diff -r "$(mirror_dir_of "$project")" "$remote/src" >/dev/null ||
+		{ fail "mirror and remote copy differ"; return; }
+	[[ ! -e $remote/src/sub ]] || { fail "deleted directory still on remote"; return; }
+	pdftotext main.pdf - | grep -q 'A changed' || { fail "change not compiled"; return; }
+	pass
+}
+
+test_same_size_edit_within_a_second() {
+	new_project samesize
+	local second=$((EPOCHSECONDS - 10))
+	write_doc "$project/main.tex" 'Version AAA.'
+	touch -d "@$second.100000000" "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	write_doc "$project/main.tex" 'Version BBB.'
+	touch -d "@$second.900000000" "$project/main.tex"
+	expect_status 0 || return
+	pdftotext main.pdf - | grep -q 'Version BBB' || { fail "same-size edit lost"; return; }
+	pass
+}
+
+test_resync_after_remote_loss() {
+	new_project resync
+	write_doc "$project/main.tex" 'Before.'
+	cd "$project" || return
+	expect_status 0 || return
+	rm -rf -- "$(remote_dir_of "$project")"
+	write_doc "$project/main.tex" 'After the loss.'
+	expect_status 0 || return
+	grep -q 'sending everything' "$work/output" ||
+		{ fail "no full upload after the remote copy vanished"; return; }
+	pdftotext main.pdf - | grep -q 'After the loss' || { fail "PDF not rebuilt"; return; }
+	expect_status 0 || return
+	grep -q 'sending everything' "$work/output" &&
+		{ fail "still sending everything after resync"; return; }
+	pass
+}
+
+test_resync_after_remote_change() {
+	new_project diverged
+	write_doc "$project/main.tex" 'Before.'
+	printf 'x\n' >"$project/other.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	touch "$(remote_dir_of "$project")/src/main.tex"
+	printf 'y\n' >>"$project/other.tex"
+	local started=$SECONDS
+	expect_status 0 || return
+	((SECONDS - started < 30)) || { fail "recovery took $((SECONDS - started)) seconds"; return; }
+	grep -q 'sending everything' "$work/output" ||
+		{ fail "no full upload after the remote copy changed"; return; }
+	pass
+}
+
+test_compile_error() {
+	new_project error
+	write_doc "$project/main.tex" '\undefinedcommand'
+	cd "$project" || return
+	expect_status 1 || return
+	[[ -s main.log ]] || { fail "no log after a failed build"; return; }
+	grep -q 'Undefined control sequence' main.log ||
+		{ fail "log does not show the error"; return; }
+	pass
+}
+
+test_xelatex_option() {
+	new_project xelatex
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 -e xelatex || return
+	head -n 1 main.log | grep -q XeTeX || { fail "main.pdf not made by XeTeX"; return; }
+	pass
+}
+
+test_xelatex_magic_comment() {
+	new_project magic
+	write_doc "$project/main.tex"
+	sed -i '1i % !TEX program = xelatex' "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	head -n 1 main.log | grep -q XeTeX || { fail "magic comment ignored"; return; }
+	pass
+}
+
+test_tex_root_comment() {
+	new_project texroot
+	cat >"$project/main.tex" <<'EOF'
+\documentclass{article}
+\begin{document}
+\input{chapters/intro}
+\end{document}
+EOF
+	mkdir -p "$project/chapters"
+	printf '%% !TEX root = ../main.tex\nIntro.\n' >"$project/chapters/intro.tex"
+	cd "$project/chapters" || return
+	expect_status 0 intro.tex || return
+	[[ -s $project/main.pdf ]] || { fail "main.pdf not built from TeX root"; return; }
+	pass
+}
+
+test_lrcsrc_root_and_main() {
+	new_project lrcsrc
+	printf 'LRCS_MAIN=doc/thesis.tex\n' >"$project/.lrcsrc"
+	mkdir -p "$project/doc"
+	cat >"$project/doc/thesis.tex" <<'EOF'
+\documentclass{article}
+\begin{document}
+\input{../shared/text}
+\end{document}
+EOF
+	mkdir -p "$project/shared"
+	printf 'Shared text.\n' >"$project/shared/text.tex"
+	cd "$project/shared" || return
+	expect_status 0 || return
+	[[ -s $project/doc/thesis.pdf ]] || { fail "doc/thesis.pdf missing"; return; }
+	gzip -dc "$project/doc/thesis.synctex.gz" | grep -q -F "$project/doc/" ||
+		{ fail "SyncTeX path wrong for a main file in a subdirectory"; return; }
+	pass
+}
+
+test_ambiguous_main() {
+	new_project ambiguous
+	write_doc "$project/one.tex"
+	write_doc "$project/two.tex"
+	cd "$project" || return
+	expect_status 2 || return
+	grep -q 'several main file candidates' "$work/output" ||
+		{ fail "unexpected message"; return; }
+	pass
+}
+
+test_no_host() {
+	new_project nohost
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	LRCS_HOST='' expect_status 2 || return
+	pass
+}
+
+test_bad_engine() {
+	new_project engine
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 2 -e context || return
+	pass
+}
+
+test_clean() {
+	new_project clean
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	local remote
+	remote=$(remote_dir_of "$project")
+	expect_status 0 clean || return
+	[[ -d $remote/src && ! -e $remote/build ]] || { fail "clean did not remove only the build"; return; }
+	expect_status 0 clean -a || return
+	[[ ! -e $remote ]] || { fail "clean -a left $remote"; return; }
+	[[ ! -e $(mirror_dir_of "$project") ]] || { fail "clean -a left the local mirror"; return; }
+	expect_status 0 || return
+	[[ -s main.pdf ]] || { fail "no build after clean -a"; return; }
+	pass
+}
+
+test_list() {
+	new_project list
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	expect_status 0 list || return
+	grep -q 'my__proj_list-' "$work/output" || { fail "project missing from list"; return; }
+	pass
+}
+
+test_check() {
+	cd "$work" || return
+	expect_status 0 check || return
+	grep -q '^latexmk ' "$work/output" || { fail "check output lacks latexmk"; return; }
+	pass
+}
+
+test_lualatex() {
+	new_project lualatex
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 -e lualatex || return
+	head -n 1 main.log | grep -q -E 'LuaHBTeX|LuaTeX' || { fail "main.pdf not made by LuaTeX"; return; }
+	pass
+}
+
+test_aux_and_log_paths() {
+	new_project auxlog
+	write_doc "$project/main.tex" '\label{here}Text.'
+	cd "$project" || return
+	expect_status 0 || return
+	[[ -s main.aux ]] || { fail "main.aux not fetched"; return; }
+	grep -q -F "$LRCS_TEST_REMOTE_HOME" main.log && { fail "log still names remote paths"; return; }
+	grep -q -F "$project/main.aux" main.log || { fail "log paths not rewritten to $project"; return; }
+	pass
+}
+
+test_force() {
+	new_project force
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	expect_status 0 || return
+	grep -q "Run number 1 of rule 'pdflatex'" "$work/output" &&
+		{ fail "unchanged project was recompiled without -f"; return; }
+	expect_status 0 -f || return
+	grep -q "Run number 1 of rule 'pdflatex'" "$work/output" ||
+		{ fail "-f did not force a run"; return; }
+	pass
+}
+
+test_timeout() {
+	new_project timeout
+	write_doc "$project/main.tex" '\def\loop{\loop}\loop'
+	cd "$project" || return
+	local started=$SECONDS remote
+	LRCS_TIMEOUT=2 expect_status 1 || return
+	((SECONDS - started < 20)) || { fail "timeout took $((SECONDS - started)) seconds"; return; }
+	grep -q 'stopped the build after 2 seconds' "$work/output" ||
+		{ fail "no timeout message"; return; }
+	remote=$(remote_dir_of "$project")
+	pgrep -f -- "$remote/" >/dev/null && { fail "processes left running on the server"; return; }
+	write_doc "$project/main.tex" 'Fixed.'
+	started=$SECONDS
+	expect_status 0 -f || return
+	((SECONDS - started < 20)) || { fail "the next build waited for a lock"; return; }
+	pass
+}
+
+test_cancel() {
+	new_project cancel
+	write_doc "$project/main.tex" '\def\loop{\loop}\loop'
+	cd "$project" || return
+	local remote pid tries
+	remote=$(remote_dir_of "$project")
+	: >"$work/output"
+	LRCS_TIMEOUT=0 setsid "$lrcs" >>"$work/output" 2>&1 &
+	pid=$!
+	wait_for_output 'Run number 1' ||
+		{ kill -KILL -- "-$pid"; fail "build never started"; return; }
+	sleep 1
+	# A background job ignores SIGINT, so stand in for Ctrl-C with TERM.
+	kill -TERM -- "-$pid"
+	wait "$pid" 2>/dev/null
+	for ((tries = 0; tries < 25; tries++)); do
+		pgrep -f -- "$remote/build" >/dev/null || break
+		sleep 0.2
+	done
+	if pgrep -f -- "$remote/build" >/dev/null; then
+		pkill -KILL -f -- "$remote/build"
+		fail "interrupt left the build running on the server"
+		return
+	fi
+	grep -q 'stopping the build' "$work/output" || { fail "no cancel message"; return; }
+	write_doc "$project/main.tex" 'Fixed.'
+	expect_status 0 -f || return
+	pass
+}
+
+test_config_is_not_executed() {
+	new_project config
+	write_doc "$project/main.tex"
+	# shellcheck disable=SC2016
+	printf 'LRCS_ENGINE=$(touch %s/pwned)\n' "$work" >"$project/.lrcsrc"
+	cd "$project" || return
+	expect_status 2 || return
+	[[ ! -e $work/pwned ]] || { fail ".lrcsrc ran code"; return; }
+	mkdir -p "$project/sub"
+	mv "$project/main.tex" "$project/sub/main.tex"
+	printf "# comment\n\n  LRCS_MAIN = 'sub/main.tex'\nLRCS_ENGINE=\"xelatex\"\n" >"$project/.lrcsrc"
+	expect_status 0 || return
+	head -n 1 sub/main.log | grep -q XeTeX || { fail "quoted settings not read"; return; }
+	printf 'LRCS_BOGUS=1\n' >"$project/.lrcsrc"
+	expect_status 2 || return
+	grep -q 'unknown setting LRCS_BOGUS' "$work/output" || { fail "unknown setting accepted"; return; }
+	pass
+}
+
+test_hints() {
+	new_project hints
+	cat >"$project/main.tex" <<'EOF'
+\documentclass{article}
+\usepackage{nonexistentpkgxyz}
+\begin{document}
+Text.
+\end{document}
+EOF
+	cd "$project" || return
+	expect_status 1 || return
+	grep -q 'hint: nonexistentpkgxyz.sty is missing' "$work/output" ||
+		{ fail "no hint for a missing package"; return; }
+	printf 'Outside.\n' >"$project/../outside.tex"
+	write_doc "$project/main.tex" '\input{../outside}'
+	expect_status 1 || return
+	grep -q 'hint: ../outside.tex lies outside the project root' "$work/output" ||
+		{ fail "no hint for a file outside the root"; return; }
+	pass
+}
+
+test_sparse_mirror() {
+	new_project sparse
+	write_doc "$project/main.tex"
+	seq 100000 >"$project/data.txt"
+	cd "$project" || return
+	expect_status 0 || return
+	local remote mirror
+	remote=$(remote_dir_of "$project")
+	mirror=$(mirror_dir_of "$project")
+	(($(stat -c %b "$mirror/data.txt") == 0)) || { fail "mirror copy of a large file takes space"; return; }
+	cmp -s "$project/data.txt" "$remote/src/data.txt" || { fail "remote copy differs"; return; }
+	seq 100001 >"$project/data.txt"
+	expect_status 0 || return
+	cmp -s "$project/data.txt" "$remote/src/data.txt" || { fail "changed large file not sent"; return; }
+	grep -q 'sending everything' "$work/output" && { fail "sparse mirror forced a full upload"; return; }
+	pass
+}
+
+test_prune() {
+	new_project prune
+	write_doc "$project/main.tex"
+	cd "$project" || return
+	expect_status 0 || return
+	local remote mirror
+	remote=$(remote_dir_of "$project")
+	mirror=$(mirror_dir_of "$project")
+	expect_status 0 list || return
+	grep -q -F "$project" "$work/output" || { fail "list does not show the local directory"; return; }
+	cd "$work" || return
+	mv "$project" "$project.moved"
+	expect_status 0 prune -n || return
+	grep -q "would remove ${remote##*/}" "$work/output" || { fail "dry run does not list the copy"; return; }
+	[[ -d $remote ]] || { fail "dry run deleted the copy"; return; }
+	expect_status 0 prune || return
+	[[ ! -e $remote ]] || { fail "prune left the remote copy"; return; }
+	[[ ! -e ${mirror%/mirror} ]] || { fail "prune left the local mirror"; return; }
+	pass
+}
+
+test_watch_skips_unsent_changes() {
+	if ! command -v inotifywait >/dev/null; then
+		current+=" (skipped: no inotifywait)"
+		pass
+		return
+	fi
+	new_project watchskip
+	write_doc "$project/main.tex"
+	printf 'notes.txt\n' >"$project/.lrcsignore"
+	cd "$project" || return
+	: >"$work/output"
+	setsid "$lrcs" watch >>"$work/output" 2>&1 &
+	local pid=$! builds
+	wait_for_output 'watching' ||
+		{ kill -- "-$pid"; fail "initial build never finished"; return; }
+	printf 'scratch\n' >"$project/notes.txt"
+	sleep 3
+	builds=$(grep -c "build finished" "$work/output")
+	kill -- "-$pid"
+	wait "$pid" 2>/dev/null
+	((builds == 1)) || { fail "an ignored file triggered a build"; return; }
+	pass
+}
+
+test_check_reports_protocol() {
+	cd "$work" || return
+	expect_status 0 check || return
+	grep -q '(protocol [0-9]*)' "$work/output" || { fail "no rsync protocol in check"; return; }
+	pass
+}
+
+# Poll until lrcs has printed PATTERN, for at most 60 seconds.
+wait_for_output() {
+	local pattern=$1 tries
+	for ((tries = 0; tries < 300; tries++)); do
+		grep -q -- "$pattern" "$work/output" && return 0
+		sleep 0.2
+	done
+	return 1
+}
+
+test_watch() {
+	if ! command -v inotifywait >/dev/null; then
+		current+=" (skipped: no inotifywait)"
+		pass
+		return
+	fi
+	new_project watch
+	write_doc "$project/main.tex" 'First version.'
+	cd "$project" || return
+	: >"$work/output"
+	setsid "$lrcs" watch >>"$work/output" 2>&1 &
+	local pid=$! builds
+	wait_for_output 'Run number 1' ||
+		{ kill -- "-$pid"; fail "initial build never started"; return; }
+	write_doc "$project/main.tex" 'Second version.'
+	wait_for_output 'watching .*$' ||
+		{ kill -- "-$pid"; fail "initial build never finished"; return; }
+	sleep 4
+	builds=$(grep -c "build finished" "$work/output")
+	kill -- "-$pid"
+	wait "$pid" 2>/dev/null
+	((builds == 2)) || { fail "$builds builds for one change during the first build"; grep -n -E "lrcs:|Latexmk: (applying|Nothing|All)|Run number" "$work/output" | head -20; return; }
+	pdftotext main.pdf - | grep -q 'Second version' ||
+		{ fail "PDF not updated"; return; }
+	pass
+}
+
+# With arguments, run only the named tests, e.g. "tests/run-tests watch".
+if (($#)); then
+	selected=("${@/#/test_}")
+else
+	mapfile -t selected < <(compgen -A function test_)
+fi
+for test in "${selected[@]}"; do
+	current=${test#test_}
+	"$test"
+done
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+((failed == 0))

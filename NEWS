@@ -1,0 +1,25 @@
+lrcs NEWS
+
+* Version 0.1.0 (unreleased)
+
+First version.
+
+- Compiles a LaTeX project on a remote host over SSH with latexmk and
+  fetches the PDF, log, SyncTeX and main aux file next to the main file.
+  Paths in the log and the SyncTeX file point at the local project.
+- One SSH round trip per build: rsync batches computed against a local
+  mirror carry the changes, and the outputs come back in the same session.
+  A token detects a server copy that no longer matches and resends the
+  whole project.
+- Engines: pdflatex, xelatex and lualatex, chosen with -e, a
+  "% !TEX program" comment or LRCS_ENGINE.
+- Commands: build, watch (inotify, skips changes that send nothing),
+  clean [-a], check, list and prune [-n].
+- -f forces latexmk to rerun, for after a server-side fix.
+- Builds stop after LRCS_TIMEOUT seconds (default 300), and an interrupt
+  stops the build on the server as well.
+- Hints for failures caused by missing packages or fonts on the server and
+  by files outside the project root.
+- Configuration files are parsed as NAME=value lines, never executed.
+- LRCS_ASKPASS asks for the SSH key passphrase in a window when there is
+  no terminal.

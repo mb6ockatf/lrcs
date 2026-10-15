@@ -1,0 +1,566 @@
+.\" lrcs(1) - LaTeX remote compilation service
+.\" Copyright (C) 2026 mb6ockatf
+.\"
+.\" This program is free software: you can redistribute it and/or modify
+.\" it under the terms of the GNU General Public License as published by
+.\" the Free Software Foundation, either version 3 of the License, or
+.\" (at your option) any later version.
+.\"
+.\" This program is distributed in the hope that it will be useful,
+.\" but WITHOUT ANY WARRANTY; without even the implied warranty of
+.\" MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+.\" GNU General Public License for more details.
+.\"
+.\" You should have received a copy of the GNU General Public License
+.\" along with this program.  If not, see <https://www.gnu.org/licenses/>.
+.TH LRCS 1 2026-10-15 "lrcs 0.1.0" "User Commands"
+.SH NAME
+lrcs \- compile LaTeX projects on a remote host over SSH
+.SH SYNOPSIS
+.B lrcs
+.RI [ option ]...\&
+.RB [ build ]
+.RI [ main .tex]
+.br
+.B lrcs
+.RI [ option ]...\&
+.B watch
+.RI [ main .tex]
+.br
+.B lrcs
+.RI [ option ]...\&
+.B clean
+.RB [ \-a ]
+.RI [ main .tex| dir ]
+.br
+.B lrcs
+.RI [ option ]...\&
+.B check
+.br
+.B lrcs
+.RI [ option ]...\&
+.B list
+.br
+.B lrcs
+.RI [ option ]...\&
+.B prune
+.RB [ \-n ]
+.SH DESCRIPTION
+.B lrcs
+compiles a LaTeX document on another machine and brings the result back.
+It sends the project directory to the remote host with
+.BR rsync (1),
+runs
+.BR latexmk (1)
+there, and puts the PDF, the TeX log, the SyncTeX file and the main
+.I .aux
+file into the directory of the main file, where a local build would have
+put them.
+Paths in the log and the SyncTeX file are rewritten from the server's
+directories to the local project, so error locations and forward and
+inverse search point at the files being edited.
+.PP
+Nothing runs on the server except
+.BR sshd (8),
+.BR rsync (1)
+and TeX itself: there is no daemon, and SSH keys decide who may compile.
+.PP
+A build costs one SSH round trip.
+.B lrcs
+keeps a local mirror of the server's copy of the project; rsync writes the
+differences between the project and that mirror into a batch, which goes
+to the server in the same session that compiles the document and sends the
+outputs back.
+The first build sends a batch holding the whole project, and so does any
+build after the two copies stopped matching, for example because the
+server's copy was deleted.
+.PP
+The remote build directory persists between runs, so
+.B latexmk
+reruns only the passes it needs.
+Auxiliary files live in that build directory on the server; the remote
+source tree stays pristine.
+The output of
+.B latexmk
+appears on standard error.
+.PP
+Since every fetched file is moved into place by a rename, viewers that
+reload on change, such as
+.BR zathura (1),
+never see a half-written PDF.
+.PP
+When a build fails for a reason outside the document, such as a package or
+font missing on the server or an input file outside the project root,
+.B lrcs
+prints a hint after the log.
+.SH COMMANDS
+.TP
+.B build
+Send the changes, compile and fetch the output.
+This is the default command.
+.TP
+.B watch
+Build once, then rebuild whenever a file in the project changes, until
+interrupted.
+Changes that arrive during a build trigger one more build after it; changes
+that would send nothing, such as edits to files listed in
+.IR .lrcsignore ,
+trigger none.
+Needs
+.BR inotifywait (1)
+from inotify-tools.
+.TP
+.B clean
+Delete the remote build directory, forcing the next build to start from
+scratch.
+With
+.BR \-a ,
+delete the whole remote copy of the project, sources included, and the
+local mirror.
+Project files are never touched.
+.TP
+.B check
+Report the host in use, connect to it, and list the remote tools
+.B lrcs
+needs together with their versions.
+Warns when the local and remote rsync speak different protocols, and when
+a personal TeX tree
+.RI ( TEXMFHOME )
+exists locally, since it is not uploaded.
+Exits with status 3 if a tool is missing.
+.TP
+.B list
+Show every project copy on the remote host with its disk usage and the
+local directory it belongs to, marked
+.B (gone)
+when that directory no longer exists.
+.TP
+.B prune
+Delete the remote copies and local mirrors of projects whose local
+directory no longer exists, for example after a project was moved or
+renamed.
+With
+.BR \-n ,
+only print what would be deleted.
+This assumes the remote directory serves this machine alone.
+.SH OPTIONS
+.TP
+.BI \-e " engine"
+Compile with
+.IR engine :
+.BR pdflatex ,
+.B xelatex
+or
+.BR lualatex .
+.TP
+.B \-f
+Make
+.B latexmk
+rerun every step even if no file changed (its
+.B \-g
+option).
+Needed after fixing a problem on the server, such as installing a missing
+package or font: since the project did not change,
+.B latexmk
+would otherwise keep reporting the old failure.
+.TP
+.BI \-H " host"
+Connect to
+.IR host ,
+anything
+.BR ssh (1)
+accepts as a destination, including a
+.B Host
+alias from
+.BR ssh_config (5).
+.TP
+.BI \-r " dir"
+Use
+.I dir
+as the project root instead of searching for it.
+.TP
+.B \-a
+With
+.BR clean ,
+remove the whole remote copy.
+.TP
+.B \-n
+With
+.BR prune ,
+change nothing.
+.TP
+.BR \-h ", " \-\-help
+Print a usage summary and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and license and exit.
+.SH PROJECT ROOT AND MAIN FILE
+The project root is the directory that gets sent; files the document reads
+must lie inside it, since nothing outside reaches the server.
+Symbolic links that point outside the root are the exception: the files
+they point to are sent in their place.
+.B lrcs
+picks the root as follows:
+.IP 1. 4
+the directory given with
+.BR \-r ;
+.IP 2. 4
+otherwise the nearest directory holding a
+.I .lrcsrc
+file, searching upwards from the main file, or from the current directory
+when no main file is named;
+.IP 3. 4
+otherwise the directory of the main file, or the current directory.
+.PP
+The main file is, in order of preference:
+.IP 1. 4
+the file named on the command line;
+.IP 2. 4
+.B LRCS_MAIN
+from the configuration, relative to the project root;
+.IP 3. 4
+the only
+.I .tex
+file directly in the project root with a line starting with
+.BR \edocumentclass .
+.PP
+If the first 20 lines of the chosen file contain a comment such as
+.PP
+.RS
+.EX
+% !TEX root = ../thesis.tex
+.EE
+.RE
+.PP
+.B lrcs
+compiles the file it points to instead, so a chapter file can be handed
+to
+.B lrcs
+directly.
+.PP
+.B latexmk
+runs in the directory of the main file, as it would locally, so relative
+paths in
+.B \einput
+and
+.B \eincludegraphics
+behave the same.
+.SH ENGINE
+The engine is chosen by, in order: the
+.B \-e
+option; a comment in the first 20 lines of the main file such as
+.PP
+.RS
+.EX
+% !TEX program = xelatex
+.EE
+.RE
+.PP
+the
+.B LRCS_ENGINE
+setting; and finally
+.BR pdflatex .
+.SH STOPPING A BUILD
+A build that runs longer than
+.B LRCS_TIMEOUT
+seconds, 300 by default, is stopped on the server together with every
+process it started, and
+.B lrcs
+exits with status 1.
+This catches documents that loop forever.
+.PP
+Interrupting
+.B lrcs
+during a build, with Ctrl-C or a TERM or HUP signal, stops the build on the
+server too, so that it does not keep the project locked.
+.SH CONFIGURATION
+.B lrcs
+reads
+.I ~/.config/lrcs/config
+first and then the
+.I .lrcsrc
+file in the project root.
+Environment variables of the same name override both files, and command
+line options override everything.
+.PP
+Each line of a configuration file is empty, a comment starting with
+.BR # ,
+or a setting:
+.PP
+.RS
+.EX
+NAME=value
+.EE
+.RE
+.PP
+Spaces around
+.B =
+are allowed, and one pair of single or double quotes around the value is
+removed.
+Nothing else is interpreted: the files are parsed, never run, so a
+project's
+.I .lrcsrc
+cannot execute code.
+An unknown name is an error.
+.TP
+.B LRCS_HOST
+The remote host.
+Required.
+.TP
+.B LRCS_REMOTE_DIR
+Where project copies live on the remote host, relative to the remote home
+directory unless absolute.
+Default:
+.IR .cache/lrcs .
+.TP
+.B LRCS_ENGINE
+.BR pdflatex ,
+.B xelatex
+or
+.BR lualatex .
+Default:
+.BR pdflatex .
+.TP
+.B LRCS_MAIN
+The main file, relative to the project root.
+Only meaningful in
+.IR .lrcsrc .
+.TP
+.B LRCS_LATEXMK_OPTS
+Extra options for
+.BR latexmk ,
+split into words on the server, for example
+.BR \-shell\-escape .
+.TP
+.B LRCS_TIMEOUT
+Seconds a build may run on the server; 0 means no limit.
+Default: 300.
+.TP
+.B LRCS_ASKPASS
+A program that asks for the SSH key's passphrase in a window, used when
+.B lrcs
+has to open a new connection and the key is not in
+.BR ssh\-agent (1).
+It becomes
+.BR SSH_ASKPASS ;
+see
+.BR ssh\-add (1).
+Without it, the passphrase is asked for on the terminal, which fails when
+.B lrcs
+runs without one, for example from an editor.
+.TP
+.B LRCS_SSH
+The ssh command to run, split into words.
+Default:
+.BR ssh .
+.SH FILES
+.TP
+.I ~/.config/lrcs/config
+User configuration.
+.B XDG_CONFIG_HOME
+replaces
+.I ~/.config
+when set.
+.TP
+.I .lrcsrc
+Project configuration; also marks the project root.
+.TP
+.I .lrcsignore
+Optional, in the project root:
+.BR rsync (1)
+exclude patterns, one per line, for files that the build does not need.
+Version control directories, editor swap files and TeX auxiliary files are
+always excluded.
+.TP
+.IR ~/.cache/lrcs/ name \- hash /
+The local mirror of the server's copy, the token that pairs them and the
+project's local directory.
+The mirror only serves rsync's comparison of sizes and times, so files of
+64 KiB and more are kept there as holes and take no disk space.
+.B XDG_CACHE_HOME
+replaces
+.I ~/.cache
+when set.
+.TP
+.IR $XDG_RUNTIME_DIR /lrcs\-*
+Control sockets of the shared SSH connection.
+.TP
+.IR "LRCS_REMOTE_DIR" / name \- hash /
+The remote copy of one project:
+.I src/
+holds the sources,
+.I build/
+the
+.B latexmk
+output and auxiliary files,
+.I out/
+the files fetched after a build,
+.I token
+pairs the copy with the local mirror,
+.I root
+names the local directory, and
+.I lock
+serializes builds of the same project.
+.I name
+is the project directory's name and
+.I hash
+is taken from its full local path, so two checkouts never share a copy.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+.TP
+.B 1
+The document failed to compile or the build was stopped after
+.BR LRCS_TIMEOUT ;
+the log has been fetched.
+.TP
+.B 2
+Usage or configuration error.
+.TP
+.B 3
+Connection, transfer or server-side failure.
+.SH SSH
+.B lrcs
+opens one SSH connection and reuses it for ten minutes, through the
+.B ControlMaster
+mechanism of
+.BR ssh (1).
+Everything else, such as the user name, key and proxy, belongs in
+.IR ~/.ssh/config .
+To reach the server through a local HTTP proxy, for example a Clash client
+on port 7890:
+.PP
+.RS
+.EX
+Host coral
+    HostName 203.0.113.7
+    User me
+    IdentityFile ~/.ssh/id_coral
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    ProxyCommand socat \- PROXY:127.0.0.1:%h:%p,proxyport=7890
+.EE
+.RE
+.PP
+With a passphrase-protected key and
+.BR "AddKeysToAgent yes" ,
+the first connection asks for the passphrase, on the terminal or through
+.BR LRCS_ASKPASS ,
+and the agent holds the key afterwards.
+.PP
+Keep the server's
+.BR sshd_config (5)
+at key-only login
+.RB ( "PasswordAuthentication no" ,
+.BR "KbdInteractiveAuthentication no" )
+so that nobody without the key can compile, or run anything else.
+.SH SERVER REQUIREMENTS
+The remote host needs a POSIX shell,
+.BR rsync ,
+.BR flock ,
+.B setsid
+(from util-linux),
+.BR gzip ,
+.BR awk ,
+.BR tar ,
+.BR latexmk ,
+.BR pdflatex ,
+.B xelatex
+and
+.BR lualatex ,
+with whatever LaTeX packages the documents use.
+.B lrcs check
+shows what is missing.
+.PP
+Packages and fonts come from the server, never from the client: a package
+in a personal TeX tree on the client, or a font installed only there, is
+unknown to the build.
+.PP
+rsync batches only apply between the same rsync protocol versions.
+If the client's and the server's rsync drift apart, every build reports
+that it is sending everything and uploads the whole project: the result is
+still correct, only slower.
+.B lrcs check
+warns about this.
+.PP
+XeLaTeX and LuaLaTeX find fonts by name through
+.BR fontconfig (3),
+so every font a document names with
+.B \esetmainfont
+and friends must be installed on the server.
+To make the fonts that ship with TeX Live usable by name, list their
+directories in a fontconfig file such as
+.IR /etc/fonts/conf.d/09\-texlive\-fonts.conf
+and run
+.BR "fc\-cache \-f" :
+.PP
+.RS
+.EX
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>/usr/share/texmf\-dist/fonts/opentype</dir>
+  <dir>/usr/share/texmf\-dist/fonts/truetype</dir>
+</fontconfig>
+.EE
+.RE
+.PP
+On Alpine Linux, the packages are:
+.PP
+.RS
+.EX
+apk add rsync flock util\-linux\-misc texlive\-full fontconfig \e
+    font\-dejavu font\-liberation
+.EE
+.RE
+.SH EXAMPLES
+Compile the document in the current directory:
+.PP
+.RS
+.EX
+lrcs
+.EE
+.RE
+.PP
+Recompile on every save, with XeLaTeX:
+.PP
+.RS
+.EX
+lrcs \-e xelatex watch thesis.tex
+.EE
+.RE
+.PP
+After installing a missing font on the server, rebuild from scratch:
+.PP
+.RS
+.EX
+lrcs \-f
+.EE
+.RE
+.PP
+A project whose main file sits in a subdirectory, in
+.IR .lrcsrc :
+.PP
+.RS
+.EX
+LRCS_MAIN=src/thesis.tex
+LRCS_ENGINE=xelatex
+.EE
+.RE
+.PP
+Remove the server copies of projects that were moved or deleted here:
+.PP
+.RS
+.EX
+lrcs prune \-n
+lrcs prune
+.EE
+.RE
+.SH SEE ALSO
+.BR latexmk (1),
+.BR rsync (1),
+.BR ssh (1),
+.BR ssh_config (5),
+.BR inotifywait (1),
+.BR zathura (1)

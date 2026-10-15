@@ -1,0 +1,38 @@
+#!/bin/sh
+#
+# Stand-in for ssh(1) used by the test suite.  It accepts the options lrcs
+# and rsync pass, ignores the host, and runs the remote command locally
+# with $LRCS_TEST_REMOTE_HOME as the working directory, the way sshd runs
+# it in the remote user's home.
+#
+# Copyright (C) 2026 mb6ockatf
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+no_command=no
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o | -p | -l | -i | -F) shift 2 ;;
+	-O) exit 0 ;;
+	-N) no_command=yes; shift ;;
+	--) shift; break ;;
+	-*) shift ;;
+	*) break ;;
+	esac
+done
+[ $# -gt 0 ] || { echo "fake-ssh: no host" >&2; exit 255; }
+shift
+[ "$no_command" = yes ] && exit 0
+cd "${LRCS_TEST_REMOTE_HOME:?}" || exit 255
+exec sh -c "$*"

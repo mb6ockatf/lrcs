@@ -1,0 +1,22 @@
+# ~/.config/lrcs/config: user configuration for lrcs(1).
+# A .lrcsrc file in a project root may set the same names.
+# Lines are NAME=value; nothing is expanded, so write absolute paths.
+
+# Remote host, as given to ssh(1); a Host alias from ~/.ssh/config works.
+LRCS_HOST=coral
+
+# Where project copies live on the remote host (relative to its home).
+#LRCS_REMOTE_DIR=.cache/lrcs
+
+# pdflatex, xelatex or lualatex.
+#LRCS_ENGINE=pdflatex
+
+# Seconds a build may run on the server; 0 means no limit.
+#LRCS_TIMEOUT=300
+
+# Program that asks for the SSH key passphrase in a window, for when lrcs
+# runs without a terminal and the key is not in ssh-agent.
+#LRCS_ASKPASS=/usr/bin/ssh-askpass
+
+# Extra latexmk options, split into words on the server.
+#LRCS_LATEXMK_OPTS=

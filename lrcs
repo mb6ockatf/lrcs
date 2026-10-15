@@ -1,0 +1,1008 @@
+#!/usr/bin/env bash
+#
+# lrcs - compile LaTeX projects on a remote host over SSH.
+#
+# rsync packs the changes since the last build into a batch, one SSH
+# session applies it on the server, runs latexmk in a persistent build
+# directory and streams the PDF, log, SyncTeX and aux files back next to
+# the main file.  See lrcs(1).
+#
+# Copyright (C) 2026 mb6ockatf
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+set -o nounset -o pipefail
+
+readonly LRCS_VERSION=0.1.0
+prog=${0##*/}
+
+readonly EXIT_COMPILE=1 EXIT_USAGE=2 EXIT_REMOTE=3 EXIT_RESYNC=4
+
+readonly CONFIG_VARS=(LRCS_HOST LRCS_REMOTE_DIR LRCS_ENGINE LRCS_MAIN
+	LRCS_LATEXMK_OPTS LRCS_SSH LRCS_TIMEOUT LRCS_ASKPASS)
+
+# Files that never need to reach the server.  The *.ext patterns also tell
+# watch mode which changes to ignore.
+readonly VCS_EXCLUDES=(.git/ .hg/ .svn/ '.lrcs-incoming.*/')
+readonly EDITOR_EXCLUDES=('*.swp' '*.swx' '.*.sw?' '*~' 4913)
+readonly AUX_EXCLUDES=('*.aux' '*.log' '*.fls' '*.fdb_latexmk' '*.synctex'
+	'*.synctex.gz' '*.synctex(busy)' '*.synctex.gz(busy)' '*.out' '*.toc'
+	'*.lof' '*.lot' '*.blg' '*.bcf' '*.run.xml' '*.xdv' '*.nav' '*.snm'
+	'*.vrb' '*.idx' '*.ilg' '*.ind')
+
+# Mirror files at least this large are kept as holes; see sparsify_mirror.
+readonly SPARSE_MIN_BYTES=65536
+
+usage() {
+	cat <<EOF
+Usage: $prog [OPTION]... [build] [MAIN.tex]
+       $prog [OPTION]... watch [MAIN.tex]
+       $prog [OPTION]... clean [-a] [MAIN.tex|DIR]
+       $prog [OPTION]... check
+       $prog [OPTION]... list
+       $prog [OPTION]... prune [-n]
+
+Compile a LaTeX project on a remote host over SSH and fetch the PDF.
+
+Options:
+  -e ENGINE   TeX engine: pdflatex, xelatex or lualatex
+  -f          make latexmk rebuild everything, even if nothing changed
+  -H HOST     remote host, as given to ssh(1)
+  -r DIR      project root (default: the nearest directory holding
+              .lrcsrc, else the directory of the main file)
+  -a          with clean: delete the whole remote copy, sources included
+  -n          with prune: only show what would be deleted
+  -h          show this help and exit
+  -V          show the version and exit
+
+See lrcs(1) for details.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit "$EXIT_USAGE"
+}
+
+warn() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+# Quote one word for a POSIX shell.
+shquote() {
+	local word=$1
+	printf "'%s'" "${word//\'/\'\\\'\'}"
+}
+
+# Escape rsync filter wildcards so the name matches literally.
+rsync_escape() {
+	local name=$1
+	name=${name//\\/\\\\}
+	name=${name//\*/\\*}
+	name=${name//\?/\\?}
+	name=${name//\[/\\[}
+	printf '%s' "$name"
+}
+
+# Configuration precedence: command line > environment > project .lrcsrc >
+# user config > defaults.  The environment is captured once so that
+# reading a config file cannot override it.
+declare -A env_saved=()
+
+capture_env() {
+	local var
+	for var in "${CONFIG_VARS[@]}"; do
+		if [[ -v $var ]]; then
+			env_saved[$var]=${!var}
+		fi
+	done
+}
+
+# Config files hold NAME=VALUE lines and are parsed, never executed, so a
+# project's .lrcsrc cannot run code.
+load_config() {
+	local file=$1 line name value number=0 var known
+	if [[ -f $file ]]; then
+		while IFS= read -r line || [[ -n $line ]]; do
+			number=$((number + 1))
+			line=${line#"${line%%[![:space:]]*}"}
+			line=${line%"${line##*[![:space:]]}"}
+			[[ -z $line || $line == '#'* ]] && continue
+			[[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] ||
+				die "$file:$number: expected NAME=VALUE"
+			name=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+			known=no
+			for var in "${CONFIG_VARS[@]}"; do
+				[[ $var == "$name" ]] && known=yes
+			done
+			[[ $known == yes ]] || die "$file:$number: unknown setting $name"
+			if [[ $value =~ ^\'(.*)\'$ || $value =~ ^\"(.*)\"$ ]]; then
+				value=${BASH_REMATCH[1]}
+			fi
+			printf -v "$name" '%s' "$value"
+		done <"$file"
+	fi
+	for var in "${!env_saved[@]}"; do
+		printf -v "$var" '%s' "${env_saved[$var]}"
+	done
+}
+
+find_root() {
+	local dir
+	dir=$(realpath -- "$1") || return 1
+	while :; do
+		if [[ -f $dir/.lrcsrc ]]; then
+			printf '%s\n' "$dir"
+			return 0
+		fi
+		[[ $dir == / ]] && return 1
+		dir=${dir%/*}
+		dir=${dir:-/}
+	done
+}
+
+# Print the file a "% !TEX root = ..." comment in FILE points to, or FILE.
+follow_tex_root() {
+	local file=$1 line target
+	local regex='^%[[:space:]]*![[:space:]]*[Tt][Ee][Xx][[:space:]]+root[[:space:]]*=[[:space:]]*(.*[^[:space:]])'
+	while IFS= read -r line; do
+		if [[ $line =~ $regex ]]; then
+			target=${BASH_REMATCH[1]}
+			[[ $target == /* ]] || target=${file%/*}/$target
+			[[ -f $target ]] || die "$file: TeX root $target not found"
+			realpath -- "$target"
+			return
+		fi
+	done < <(head -n 20 -- "$file")
+	printf '%s\n' "$file"
+}
+
+# Print the engine a "% !TEX program = ..." comment in FILE names, if any.
+magic_engine() {
+	local line
+	local regex='^%[[:space:]]*![[:space:]]*[Tt][Ee][Xx][[:space:]]+(TS-)?program[[:space:]]*=[[:space:]]*([A-Za-z]+)'
+	while IFS= read -r line; do
+		if [[ $line =~ $regex ]]; then
+			printf '%s\n' "${BASH_REMATCH[2],,}"
+			return
+		fi
+	done < <(head -n 20 -- "$1")
+}
+
+guess_main() {
+	local dir=$1 file
+	local -a found=()
+	for file in "$dir"/*.tex; do
+		[[ -f $file ]] || continue
+		if grep -q '^[[:space:]]*\\documentclass' -- "$file"; then
+			found+=("$file")
+		fi
+	done
+	case ${#found[@]} in
+	1) realpath -- "${found[0]}" ;;
+	0) die "no main file in $dir: name one or set LRCS_MAIN in .lrcsrc" ;;
+	*) die "several main file candidates in $dir (${found[*]##*/}): name one or set LRCS_MAIN in .lrcsrc" ;;
+	esac
+}
+
+# Set root, remote_project and local_cache, starting the search for
+# .lrcsrc at START, and read the project configuration.
+resolve_root() {
+	local start=$1 name hash
+
+	if [[ -n $opt_root ]]; then
+		[[ -d $opt_root ]] || die "$opt_root: no such directory"
+		root=$(realpath -- "$opt_root") || exit "$EXIT_USAGE"
+	elif ! root=$(find_root "$start"); then
+		root=$start
+	fi
+	load_config "$root/.lrcsrc"
+	check_settings
+
+	name=${root##*/}
+	name=${name:-root}
+	name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
+	hash=$(printf '%s' "$root" | sha256sum)
+	remote_project=${LRCS_REMOTE_DIR%/}/$name-${hash:0:12}
+	local_cache=$cache_base/$name-${hash:0:12}
+}
+
+check_settings() {
+	[[ -n ${LRCS_REMOTE_DIR:-} ]] || die "LRCS_REMOTE_DIR must not be empty"
+	[[ ${LRCS_TIMEOUT:-0} =~ ^[0-9]+$ ]] ||
+		die "LRCS_TIMEOUT must be a number of seconds, not '$LRCS_TIMEOUT'"
+}
+
+# Set root, remote_project, local_cache, main_rel, main_dir_prefix, job,
+# engine and local_out_dir from the command line, the configuration and
+# the files.
+resolve_project() {
+	local main_path=${1:-} start magic
+
+	if [[ -n $main_path ]]; then
+		[[ -f $main_path ]] || die "$main_path: no such file"
+		main_path=$(realpath -- "$main_path") || exit "$EXIT_USAGE"
+		main_path=$(follow_tex_root "$main_path") || exit "$EXIT_USAGE"
+		start=${main_path%/*}
+	else
+		start=$(realpath -- "$PWD") || exit "$EXIT_USAGE"
+	fi
+	resolve_root "$start"
+
+	if [[ -z $main_path ]]; then
+		if [[ -n ${LRCS_MAIN:-} ]]; then
+			[[ -f $root/$LRCS_MAIN ]] || die "LRCS_MAIN: $root/$LRCS_MAIN: no such file"
+			main_path=$(realpath -- "$root/$LRCS_MAIN") || exit "$EXIT_USAGE"
+		else
+			main_path=$(guess_main "$root") || exit "$EXIT_USAGE"
+		fi
+		main_path=$(follow_tex_root "$main_path") || exit "$EXIT_USAGE"
+	fi
+
+	main_rel=$(realpath --relative-to="$root" -- "$main_path") || exit "$EXIT_USAGE"
+	case $main_rel in
+	.. | ../*) die "$main_path is outside the project root $root" ;;
+	esac
+	[[ $main_rel == *.tex ]] || die "$main_rel: the main file must end in .tex"
+	if [[ $main_rel == */* ]]; then
+		main_dir_prefix=${main_rel%/*}/
+	else
+		main_dir_prefix=
+	fi
+	job=${main_rel##*/}
+	job=${job%.tex}
+	local_out_dir=$root/${main_dir_prefix%/}
+
+	magic=$(magic_engine "$main_path")
+	engine=${opt_engine:-${magic:-${LRCS_ENGINE:-pdflatex}}}
+	case $engine in
+	pdflatex | xelatex | lualatex) ;;
+	*) die "unsupported engine '$engine' (use pdflatex, xelatex or lualatex)" ;;
+	esac
+}
+
+setup_ssh() {
+	local control_dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+
+	# A socket path must stay under 108 bytes; %C expands to 40.
+	((${#control_dir} + 46 < 108)) || control_dir=/tmp
+
+	[[ -n ${opt_host:-} ]] && LRCS_HOST=$opt_host
+	[[ -n ${LRCS_HOST:-} ]] || die "no remote host: use -H or set LRCS_HOST in $user_config"
+	host=$LRCS_HOST
+
+	read -r -a ssh_cmd <<<"${LRCS_SSH:-ssh}"
+	ssh_cmd+=(-o ControlMaster=auto -o "ControlPath=$control_dir/lrcs-%C"
+		-o ControlPersist=10m)
+}
+
+# Open the shared connection up front, detached from our stdout, so later
+# ssh calls reuse it and nothing waits on the background master.  With
+# LRCS_ASKPASS set, a key passphrase is asked for through that program,
+# which works without a terminal.
+ensure_master() {
+	local -a askpass=()
+
+	"${ssh_cmd[@]}" -O check -- "$host" >/dev/null 2>&1 && return 0
+	if [[ -n ${LRCS_ASKPASS:-} ]]; then
+		askpass=(env "SSH_ASKPASS=$LRCS_ASKPASS" SSH_ASKPASS_REQUIRE=prefer)
+	fi
+	if ! "${askpass[@]}" "${ssh_cmd[@]}" -f -N -- "$host" </dev/null >/dev/null; then
+		warn "cannot connect to $host"
+		return "$EXIT_REMOTE"
+	fi
+}
+
+# The server script travels in the command line, which leaves stdin free
+# for the change set.
+run_remote() {
+	local command arg
+	command="sh -c $(shquote "$REMOTE_SCRIPT") lrcs"
+	for arg in "$@"; do
+		command+=" $(shquote "$arg")"
+	done
+	"${ssh_cmd[@]}" -T -- "$host" "$command"
+}
+
+# Write the changes between the project and DEST, a mirror of the server's
+# source tree, into BATCH, and print them in rsync's itemized form.
+write_batch() {
+	local dest=$1 batch=$2 output status
+	local -a filters=()
+
+	for output in "$job.pdf" "$job.log" "$job.synctex.gz" "$job.aux"; do
+		filters+=("--exclude=/$(rsync_escape "$main_dir_prefix$output")")
+	done
+	if [[ -f $root/.lrcsignore ]]; then
+		filters+=("--exclude-from=$root/.lrcsignore")
+	fi
+	# --modify-window=-1 compares nanoseconds, so a second save within the
+	# same second as the first still counts as a change.
+	rsync --archive --delete --whole-file --copy-unsafe-links \
+		--modify-window=-1 --itemize-changes --only-write-batch="$batch" \
+		"${filters[@]}" \
+		--exclude-from=<(printf '%s\n' "${VCS_EXCLUDES[@]}" \
+			"${EDITOR_EXCLUDES[@]}" "${AUX_EXCLUDES[@]}") \
+		-- "$root/" "$dest/"
+	status=$?
+	rm -f -- "$batch.sh"
+	# Files that vanish mid-scan (editor temporaries) are no error.
+	((status == 24)) && status=0
+	return "$status"
+}
+
+# The mirror only serves rsync's size and time comparison, and batches are
+# written with --whole-file, so its contents are never read.  Large files
+# are therefore turned into holes of the same size and time, which keeps
+# the mirror from doubling the project's disk usage.
+sparsify_mirror() {
+	local blocks size file stamp=$local_cache/stamp
+
+	while IFS=$'\t' read -r -d '' blocks size file; do
+		((blocks > 0)) || continue
+		touch -r "$file" -- "$stamp" &&
+			truncate -s 0 -- "$file" &&
+			truncate -s "$size" -- "$file" &&
+			touch -r "$stamp" -- "$file"
+	done < <(find "$local_cache/mirror" -type f -size +$((SPARSE_MIN_BYTES - 1))c \
+		-printf '%b\t%s\t%p\0')
+}
+
+new_token() {
+	od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# Succeed when rsync's itemized CHANGES list more than directory times.
+real_changes() {
+	grep -q -v -e '^\.d' -e '^$' <<<"$1"
+}
+
+# Move the fetched files into place one rename at a time, so a viewer
+# never reads a half-written PDF.
+unpack_outputs() {
+	local archive=$1 incoming file status=0
+
+	incoming=$(mktemp -d "$local_out_dir/.lrcs-incoming.XXXXXX") || return
+	if tar -x -f "$archive" -C "$incoming"; then
+		for file in "$incoming"/*; do
+			[[ -f $file ]] || continue
+			mv -f -- "$file" "$local_out_dir/" || status=1
+		done
+	else
+		status=1
+	fi
+	rm -rf -- "$incoming"
+	return "$status"
+}
+
+# Explain the failures whose cause lies outside the document itself.
+failure_hints() {
+	local log=$local_out_dir/$job.log name
+	local regex="(LaTeX Error: File|I can't find file) \`([^']*)'"
+	local -A seen=()
+
+	[[ -f $log ]] || return 0
+	while IFS= read -r name; do
+		[[ $name =~ $regex ]] || continue
+		name=${BASH_REMATCH[2]}
+		[[ -v seen[$name] ]] && continue
+		seen[$name]=1
+		case $name in
+		/* | ../* | */../*)
+			warn "hint: $name lies outside the project root $root and was not uploaded; widen the root with -r or a .lrcsrc file"
+			;;
+		*.sty | *.cls | *.bst | *.def)
+			warn "hint: $name is missing on $host; install it there, then rebuild with -f"
+			;;
+		esac
+	done < <(grep -E "LaTeX Error: File \`|I can't find file \`" -- "$log")
+	if grep -q -E 'fontspec Error|The font .* cannot be found|Font .* not (found|loadable)' -- "$log"; then
+		warn "hint: fonts come from $host, not from this machine; install the font there, then rebuild with -f"
+	fi
+}
+
+# Set when a build is running on the server, so an interrupt can stop it.
+remote_build_running=no
+
+on_signal() {
+	local signal=$1
+	trap - INT TERM HUP
+	if [[ $remote_build_running == yes ]]; then
+		warn "stopping the build on $host"
+		run_remote cancel "$remote_project" </dev/null >/dev/null 2>&1
+	fi
+	stop_watcher
+	kill -s "$signal" "$$"
+}
+
+stop_watcher() {
+	if [[ -n ${watch_pid:-} ]]; then
+		kill "$watch_pid" 2>/dev/null
+		watch_pid=
+	fi
+}
+
+# One build costs a single SSH round trip: rsync writes the changes
+# between the project and the local mirror into a batch, and the server
+# applies that batch, compiles and returns the outputs in the same
+# session.  The first build sends a batch made against an empty tree.
+# With the argument "watch", a build with nothing to send is skipped.
+do_build() {
+	local lock_fd status
+
+	build_skipped=no
+	ensure_master || return
+	mkdir -p -- "$local_cache" || return "$EXIT_REMOTE"
+	exec {lock_fd}>"$local_cache/lock" || return "$EXIT_REMOTE"
+	flock "$lock_fd" || return "$EXIT_REMOTE"
+	do_locked_build "${1:-}"
+	status=$?
+	exec {lock_fd}>&-
+	if ((status == EXIT_COMPILE)); then
+		failure_hints
+	fi
+	return "$status"
+}
+
+do_locked_build() {
+	local mode=$1 batch=$local_cache/batch archive=$local_cache/outputs.tar
+	local sync token target changes status tries
+
+	printf '%s\n' "$root" >"$local_cache/root"
+	for ((tries = 0; tries < 2; tries++)); do
+		rm -f -- "$batch"
+		if [[ -f $local_cache/token && -d $local_cache/mirror ]]; then
+			sync='batch'
+			token=$(<"$local_cache/token")
+			target=$local_cache/mirror
+		else
+			sync='full'
+			token=$(new_token) || return "$EXIT_REMOTE"
+			target=$local_cache/mirror.new
+			rm -rf -- "$target" && mkdir -p -- "$target" || return "$EXIT_REMOTE"
+		fi
+		if ! changes=$(write_batch "$target" "$batch"); then
+			warn "reading $root failed"
+			return "$EXIT_REMOTE"
+		fi
+		if [[ $mode == watch && $sync == batch ]] && ! real_changes "$changes"; then
+			build_skipped=yes
+			rm -f -- "$batch"
+			return 0
+		fi
+
+		remote_build_running=yes
+		run_remote build "$remote_project" "$main_rel" "$engine" "$root" \
+			"${LRCS_LATEXMK_OPTS:-}" "$sync" "$token" "$opt_force" \
+			"${LRCS_TIMEOUT:-300}" <"$batch" >"$archive" {lock_fd}>&-
+		status=$?
+		remote_build_running=no
+
+		case $status in
+		0 | "$EXIT_COMPILE")
+			if rsync --read-batch="$batch" --modify-window=-1 --archive --delete "$target/"; then
+				if [[ $sync == full ]]; then
+					rm -rf -- "$local_cache/mirror" &&
+						mv -- "$target" "$local_cache/mirror" &&
+						printf '%s\n' "$token" >"$local_cache/token"
+				fi
+				sparsify_mirror
+			else
+				rm -f -- "$local_cache/token"
+			fi
+			break
+			;;
+		"$EXIT_RESYNC")
+			rm -f -- "$local_cache/token"
+			[[ $sync == batch ]] && continue
+			break
+			;;
+		*)
+			rm -f -- "$local_cache/token"
+			break
+			;;
+		esac
+	done
+	rm -f -- "$batch"
+
+	if ((status != 0 && status != EXIT_COMPILE)); then
+		warn "remote build on $host failed (status $status)"
+		return "$EXIT_REMOTE"
+	fi
+	if ! unpack_outputs "$archive"; then
+		warn "unpacking the output from $host failed"
+		return "$EXIT_REMOTE"
+	fi
+	return "$status"
+}
+
+# Succeed when a change to PATH should trigger a rebuild in watch mode.
+watch_relevant() {
+	local rel=${1#"$root"/} name=${1##*/} pattern
+
+	case /$rel/ in
+	*/.git/* | */.hg/* | */.svn/* | */.lrcs-incoming.*/*) return 1 ;;
+	esac
+	case $rel in
+	"$main_dir_prefix$job.pdf" | "$main_dir_prefix.$job".*) return 1 ;;
+	esac
+	for pattern in "${EDITOR_EXCLUDES[@]}" "${AUX_EXCLUDES[@]}"; do
+		# shellcheck disable=SC2053
+		[[ $name == $pattern ]] && return 1
+	done
+	return 0
+}
+
+cmd_build() {
+	resolve_project "$@"
+	setup_ssh
+	do_build
+}
+
+cmd_watch() {
+	local path events status
+
+	command -v inotifywait >/dev/null ||
+		die "watch needs inotifywait from inotify-tools"
+	resolve_project "$@"
+	setup_ssh
+	# The first build starts once inotifywait reports its watches in place,
+	# so saves made during that build are not lost.  Its diagnostics share
+	# the stream with the events and are told apart by not being paths.
+	exec {events}< <(exec inotifywait --monitor --recursive --format '%w%f' \
+		--event close_write,moved_to,moved_from,create,delete -- "$root" 2>&1)
+	watch_pid=$!
+	while IFS= read -r -u "$events" path; do
+		[[ $path == 'Watches established.' ]] && break
+		[[ $path == 'Setting up watches.'* ]] || warn "$path"
+	done
+	[[ $path == 'Watches established.' ]] || exit "$EXIT_USAGE"
+
+	do_build
+	warn "build finished with status $?; watching $root (interrupt to stop)"
+	while IFS= read -r -u "$events" path; do
+		if [[ $path != "$root"/* ]]; then
+			warn "$path"
+			continue
+		fi
+		watch_relevant "$path" || continue
+		while IFS= read -r -t 0.3 -u "$events" path; do
+			:
+		done
+		do_build watch
+		status=$?
+		[[ $build_skipped == yes ]] ||
+			warn "build finished with status $status; watching $root"
+	done
+	stop_watcher
+	die "inotifywait stopped"
+}
+
+cmd_clean() {
+	local start
+
+	if (($#)); then
+		[[ -e $1 ]] || die "$1: no such file or directory"
+		start=$1
+		[[ -d $start ]] || start=$(dirname -- "$start")
+	else
+		start=$PWD
+	fi
+	start=$(realpath -- "$start") || exit "$EXIT_USAGE"
+	resolve_root "$start"
+	setup_ssh
+	ensure_master || return
+	run_remote clean "$remote_project" "$opt_all" </dev/null || return "$EXIT_REMOTE"
+	if [[ $opt_all == yes ]]; then
+		rm -rf -- "$local_cache"
+	fi
+}
+
+load_cwd_project_config() {
+	local found
+	if [[ -n $opt_root ]]; then
+		load_config "$opt_root/.lrcsrc"
+	elif found=$(find_root "$PWD"); then
+		load_config "$found/.lrcsrc"
+	fi
+	check_settings
+}
+
+rsync_protocol() {
+	sed -n 's/.*protocol version \([0-9]*\).*/\1/p;q'
+}
+
+cmd_check() {
+	local tool status=0 report local_protocol remote_protocol texmfhome
+
+	for tool in rsync ssh realpath sha256sum tar od truncate stat flock; do
+		if ! command -v "$tool" >/dev/null; then
+			warn "local tool missing: $tool"
+			status=$EXIT_REMOTE
+		fi
+	done
+	command -v inotifywait >/dev/null ||
+		warn "inotifywait (inotify-tools) missing: watch will not work"
+	texmfhome=$(kpsewhich -var-value TEXMFHOME 2>/dev/null)
+	if [[ -n $texmfhome && -d $texmfhome ]]; then
+		warn "$texmfhome exists here, but only the project is uploaded: install its packages on the server too"
+	fi
+	load_cwd_project_config
+	setup_ssh
+	printf 'host:       %s\nremote dir: %s\n' "$host" "$LRCS_REMOTE_DIR"
+	ensure_master || return
+	report=$(run_remote check </dev/null) || status=$EXIT_REMOTE
+	printf '%s\n' "$report"
+	local_protocol=$(rsync --version | rsync_protocol)
+	remote_protocol=$(sed -n 's/^rsync .*(protocol \([0-9]*\))$/\1/p' <<<"$report")
+	if [[ -n $remote_protocol && $remote_protocol != "$local_protocol" ]]; then
+		warn "rsync protocol $local_protocol here but $remote_protocol on $host: every build will send the whole project"
+	fi
+	return "$status"
+}
+
+# Print the server's project copies as SIZE<TAB>NAME<TAB>LOCAL-ROOT lines.
+remote_listing() {
+	run_remote list "$LRCS_REMOTE_DIR" </dev/null
+}
+
+cmd_list() {
+	local listing size name recorded state
+
+	load_cwd_project_config
+	setup_ssh
+	ensure_master || return
+	listing=$(remote_listing) || return "$EXIT_REMOTE"
+	while IFS=$'\t' read -r size name recorded; do
+		[[ -n $name ]] || continue
+		if [[ -z $recorded ]]; then
+			state='(local directory unknown)'
+		elif [[ -d $recorded ]]; then
+			state=$recorded
+		else
+			state="$recorded (gone)"
+		fi
+		printf '%6s  %s  %s\n' "$size" "$name" "$state"
+	done <<<"$listing"
+}
+
+# Delete the server copies and local mirrors of projects whose directory
+# no longer exists on this machine.
+cmd_prune() {
+	local listing size name recorded dir action
+
+	load_cwd_project_config
+	setup_ssh
+	ensure_master || return
+	listing=$(remote_listing) || return "$EXIT_REMOTE"
+	action=removing
+	[[ $opt_dry_run == yes ]] && action='would remove'
+	while IFS=$'\t' read -r size name recorded; do
+		[[ -n $name && -n $recorded && ! -e $recorded ]] || continue
+		printf '%s %s on %s (%s, was %s)\n' "$action" "$name" "$host" "$size" "$recorded"
+		[[ $opt_dry_run == yes ]] && continue
+		run_remote clean "${LRCS_REMOTE_DIR%/}/$name" yes </dev/null ||
+			return "$EXIT_REMOTE"
+		rm -rf -- "${cache_base:?}/$name"
+	done <<<"$listing"
+	for dir in "$cache_base"/*/; do
+		[[ -f $dir/root ]] || continue
+		recorded=$(<"$dir/root")
+		[[ -e $recorded ]] && continue
+		printf '%s local mirror %s (was %s)\n' "$action" "${dir%/}" "$recorded"
+		[[ $opt_dry_run == yes ]] || rm -rf -- "$dir"
+	done
+}
+
+# Runs on the server as sh -c SCRIPT lrcs ACTION ARG...  For a build,
+# stdout carries only the tar archive of the outputs; everything meant for
+# the user goes to stderr.
+REMOTE_SCRIPT=$(
+	cat <<'EOF'
+set -f
+set -u
+
+# Replace the server's source and build paths in a SyncTeX or log stream
+# with the local project root, and tidy "/./" left over by TeX.
+local_paths() {
+	SRC=$1/ BUILD=$2/ TO=$3/ awk '
+	function swap(line, from, to,    result, pos) {
+		result = ""
+		while ((pos = index(line, from)) > 0) {
+			result = result substr(line, 1, pos - 1) to
+			line = substr(line, pos + length(from))
+		}
+		return result line
+	}
+	{
+		line = swap(swap($0, ENVIRON["SRC"], ENVIRON["TO"]), ENVIRON["BUILD"], ENVIRON["TO"])
+		while (sub(/\/\.\//, "/", line))
+			;
+		print line
+	}'
+}
+
+# Run a command in its own session so that a timeout or a cancel can stop
+# it with every process it started.  The variables carry a prefix because
+# sh has no locals and the caller's names must survive.
+run_limited() {
+	limited_seconds=$1 limited_pidfile=$2 limited_marker=$3
+	shift 3
+	rm -f -- "$limited_marker"
+	setsid "$@" </dev/null >&2 9>&- &
+	limited_child=$!
+	printf '%s\n' "$limited_child" >"$limited_pidfile"
+	limited_watchdog=
+	if [ "$limited_seconds" -gt 0 ]; then
+		# shellcheck disable=SC2016
+		setsid sh -c 'sleep "$1" && : >"$3" && kill -TERM "-$2" && sleep 5 && kill -KILL "-$2"' \
+			sh "$limited_seconds" "$limited_child" "$limited_marker" \
+			</dev/null >/dev/null 2>&1 9>&- &
+		limited_watchdog=$!
+	fi
+	wait "$limited_child"
+	limited_result=$?
+	[ -n "$limited_watchdog" ] && kill -TERM "-$limited_watchdog" 2>/dev/null
+	rm -f -- "$limited_pidfile"
+	return "$limited_result"
+}
+
+lrcs_build() {
+	project=$1 main=$2 engine=$3 local_root=$4 extra=$5 sync=$6 token=$7
+	force=$8 limit=$9
+	case $engine in
+	pdflatex) mode=-pdf ;;
+	xelatex) mode=-xelatex ;;
+	lualatex) mode=-lualatex ;;
+	*) echo "lrcs: unknown engine $engine" >&2; return 3 ;;
+	esac
+	[ "$force" = yes ] && extra="-g $extra"
+	mkdir -p -- "$project" && cd -- "$project" || return 3
+	top=$(pwd -P)
+	src=$top/src
+	build=$top/build
+	case $main in
+	*/*) main_dir=${main%/*} ;;
+	*) main_dir=. ;;
+	esac
+	main_base=${main##*/}
+	job=${main_base%.tex}
+	outdir=$build/$main_dir
+
+	exec 9>"$top/lock" || return 3
+	if ! flock -n 9; then
+		echo "lrcs: waiting for another build of this project" >&2
+		flock 9 || return 3
+	fi
+
+	# The batch is stored first and applied under a time limit: rsync can
+	# stall instead of failing when the copy here does not match the one
+	# the batch was made for.  Times are compared to the nanosecond, as
+	# when the batch was written; otherwise a same-size edit within the
+	# second of the previous one would be skipped.
+	case $sync in
+	batch)
+		if [ ! -f "$top/token" ] || [ "$(cat -- "$top/token")" != "$token" ]; then
+			echo "lrcs: remote copy is not the expected one; sending everything" >&2
+			return 4
+		fi
+		cat >"$top/batch" || return 3
+		if ! run_limited 120 "$top/build.pid" "$top/timed-out" \
+			rsync --read-batch="$top/batch" --modify-window=-1 --archive \
+			--delete "$src/"; then
+			rm -f -- "$top/token" "$top/batch" "$top/timed-out"
+			echo "lrcs: applying the changes failed; sending everything" >&2
+			return 4
+		fi
+		;;
+	full)
+		rm -f -- "$top/token"
+		cat >"$top/batch" || return 3
+		rm -rf -- "$top/src.new" && mkdir -- "$top/src.new" || return 3
+		if ! run_limited 600 "$top/build.pid" "$top/timed-out" \
+			rsync --read-batch="$top/batch" --modify-window=-1 --archive \
+			--delete "$top/src.new/"; then
+			rm -f -- "$top/batch" "$top/timed-out"
+			echo "lrcs: unpacking the project failed" >&2
+			return 3
+		fi
+		rm -rf -- "$src" && mv -- "$top/src.new" "$src" || return 3
+		printf '%s\n' "$token" >"$top/token" || return 3
+		;;
+	esac
+	rm -f -- "$top/batch"
+	printf '%s\n' "$local_root" >"$top/root"
+
+	mkdir -p -- "$build" || return 3
+	(cd -- "$src" && find . -type d -exec sh -c 'mkdir -p -- "$1/$2"' sh "$build" {} \;) || return 3
+
+	status=0
+	cd -- "$src/$main_dir" || return 3
+	# Long lines keep paths in the log whole, so they can be rewritten.
+	# $extra is split into separate latexmk options on purpose; set -f
+	# above keeps it from globbing.
+	export max_print_line=100000
+	# shellcheck disable=SC2086
+	run_limited "$limit" "$top/build.pid" "$top/timed-out" \
+		latexmk "$mode" -synctex=1 -interaction=nonstopmode -file-line-error \
+		-outdir="$outdir" $extra "$main_base" || status=1
+	cd -- "$top" || return 3
+	if [ -f "$top/timed-out" ]; then
+		echo "lrcs: stopped the build after $limit seconds (LRCS_TIMEOUT)" >&2
+		rm -f -- "$top/timed-out"
+	fi
+
+	rm -rf -- "$top/out" && mkdir -- "$top/out" || return 3
+	for output in "$job.pdf" "$job.aux"; do
+		if [ -f "$outdir/$output" ]; then
+			cp -p -- "$outdir/$output" "$top/out/" || return 3
+		fi
+	done
+	if [ -f "$outdir/$job.log" ]; then
+		local_paths "$src" "$build" "$local_root" <"$outdir/$job.log" \
+			>"$top/out/$job.log" || return 3
+	fi
+	if [ -f "$outdir/$job.synctex.gz" ]; then
+		gzip -dc -- "$outdir/$job.synctex.gz" |
+			local_paths "$src" "$build" "$local_root" |
+			gzip -c >"$top/out/$job.synctex.gz" || return 3
+	fi
+	tar -C "$top/out" -cf - . || return 3
+	return "$status"
+}
+
+lrcs_cancel() {
+	project=$1
+	[ -f "$project/build.pid" ] || return 0
+	pid=$(cat -- "$project/build.pid")
+	kill -TERM "-$pid" 2>/dev/null
+	return 0
+}
+
+lrcs_clean() {
+	project=$1 all=$2
+	case $project in
+	'' | / | . | ..) echo "lrcs: refusing to clean '$project'" >&2; return 3 ;;
+	esac
+	[ -d "$project" ] || return 0
+	if [ "$all" = yes ]; then
+		rm -rf -- "$project"
+	else
+		rm -rf -- "$project/build" "$project/out"
+	fi
+}
+
+lrcs_check() {
+	missing=0
+	for tool in latexmk pdflatex xelatex lualatex rsync flock setsid gzip awk tar; do
+		if location=$(command -v "$tool"); then
+			printf '%-9s %s\n' "$tool" "$location"
+		else
+			printf '%-9s MISSING\n' "$tool"
+			missing=1
+		fi
+	done
+	for tool in latexmk pdflatex xelatex lualatex; do
+		if command -v "$tool" >/dev/null; then
+			"$tool" --version 2>/dev/null </dev/null | grep -v '^[[:space:]]*$' | head -n 1
+		fi
+	done
+	if command -v rsync >/dev/null; then
+		rsync --version | sed -n 's/^rsync *version \([^ ]*\) *protocol version \([0-9]*\).*/rsync \1 (protocol \2)/p'
+	fi
+	[ "$missing" = 0 ] || return 3
+}
+
+lrcs_list() {
+	base=$1
+	[ -d "$base" ] || return 0
+	cd -- "$base" || return 3
+	set +f
+	for dir in */; do
+		[ -d "$dir" ] || continue
+		name=${dir%/}
+		size=$(du -sh -- "$name" | cut -f 1)
+		recorded=
+		[ -f "$name/root" ] && recorded=$(cat -- "$name/root")
+		printf '%s\t%s\t%s\n' "$size" "$name" "$recorded"
+	done
+	return 0
+}
+
+lrcs_remote() {
+	action=$1
+	shift
+	case $action in
+	build) lrcs_build "$@" ;;
+	cancel) lrcs_cancel "$@" ;;
+	clean) lrcs_clean "$@" ;;
+	check) lrcs_check ;;
+	list) lrcs_list "$@" ;;
+	*) echo "lrcs: unknown remote action $action" >&2; return 3 ;;
+	esac
+}
+
+lrcs_remote "$@"
+exit $?
+EOF
+)
+readonly REMOTE_SCRIPT
+
+main() {
+	local -a positional=()
+	local command
+
+	opt_engine='' opt_host='' opt_root='' opt_all=no opt_force=no opt_dry_run=no
+	while (($#)); do
+		case $1 in
+		-e | -H | -r)
+			(($# >= 2)) || die "option $1 needs an argument"
+			case $1 in
+			-e) opt_engine=$2 ;;
+			-H) opt_host=$2 ;;
+			-r) opt_root=$2 ;;
+			esac
+			shift 2
+			;;
+		-a) opt_all=yes; shift ;;
+		-f) opt_force=yes; shift ;;
+		-n) opt_dry_run=yes; shift ;;
+		-h | --help) usage; exit 0 ;;
+		-V | --version)
+			printf 'lrcs %s\n%s\n' "$LRCS_VERSION" \
+				'License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>'
+			exit 0
+			;;
+		--) shift; positional+=("$@"); break ;;
+		-?*) die "unknown option $1 (try -h)" ;;
+		*) positional+=("$1"); shift ;;
+		esac
+	done
+
+	command=build
+	if ((${#positional[@]})); then
+		case ${positional[0]} in
+		build | watch | clean | check | list | prune)
+			command=${positional[0]}
+			positional=("${positional[@]:1}")
+			;;
+		esac
+	fi
+	case $command in
+	check | list | prune)
+		((${#positional[@]} == 0)) || die "$command takes no file argument"
+		;;
+	*)
+		((${#positional[@]} <= 1)) || die "too many arguments (try -h)"
+		;;
+	esac
+	[[ $opt_all == no || $command == clean ]] || die "-a only applies to clean"
+	[[ $opt_dry_run == no || $command == prune ]] || die "-n only applies to prune"
+	[[ $opt_force == no || $command == build || $command == watch ]] ||
+		die "-f only applies to build and watch"
+
+	user_config=${XDG_CONFIG_HOME:-$HOME/.config}/lrcs/config
+	cache_base=${XDG_CACHE_HOME:-$HOME/.cache}/lrcs
+	capture_env
+	LRCS_REMOTE_DIR=${LRCS_REMOTE_DIR-.cache/lrcs}
+	load_config "$user_config"
+
+	trap 'on_signal INT' INT
+	trap 'on_signal TERM' TERM
+	trap 'on_signal HUP' HUP
+	trap stop_watcher EXIT
+	"cmd_$command" "${positional[@]}"
+}
+
+main "$@"
