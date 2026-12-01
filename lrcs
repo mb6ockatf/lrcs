@@ -619,10 +619,6 @@ load_cwd_project_config() {
 	check_settings
 }
 
-rsync_protocol() {
-	sed -n 's/.*protocol version \([0-9]*\).*/\1/p;q'
-}
-
 cmd_check() {
 	local tool status=0 report local_protocol remote_protocol texmfhome
 
@@ -644,8 +640,10 @@ cmd_check() {
 	ensure_master || return
 	report=$(run_remote check </dev/null) || status=$EXIT_REMOTE
 	printf '%s\n' "$report"
-	local_protocol=$(rsync --version | rsync_protocol)
-	remote_protocol=$(sed -n 's/^rsync .*(protocol \([0-9]*\))$/\1/p' <<<"$report")
+	local_protocol='' remote_protocol=''
+	[[ $(rsync --version) =~ protocol\ version\ ([0-9]+) ]] &&
+		local_protocol=${BASH_REMATCH[1]}
+	[[ $report =~ \(protocol\ ([0-9]+)\) ]] && remote_protocol=${BASH_REMATCH[1]}
 	if [[ -n $remote_protocol && $remote_protocol != "$local_protocol" ]]; then
 		warn "rsync protocol $local_protocol here but $remote_protocol on $host: every build will send the whole project"
 	fi
@@ -712,6 +710,10 @@ REMOTE_SCRIPT=$(
 	cat <<'EOF'
 set -f
 set -u
+
+# Tools installed without root, such as a latexminted link, live here.
+PATH=$HOME/.local/bin:$PATH
+export PATH
 
 # Replace the server's source and build paths in a SyncTeX or log stream
 # with the local project root, and tidy "/./" left over by TeX.
