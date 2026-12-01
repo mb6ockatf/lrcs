@@ -472,6 +472,11 @@ and
 with whatever LaTeX packages the documents use.
 .B lrcs check
 shows what is missing.
+Builds run with
+.I ~/.local/bin
+on the server ahead of the usual
+.BR PATH ,
+for programs installed without root.
 .PP
 Packages and fonts come from the server, never from the client: a package
 in a personal TeX tree on the client, or a font installed only there, is
@@ -511,7 +516,24 @@ On Alpine Linux, the packages are:
 .RS
 .EX
 apk add rsync flock util\-linux\-misc texlive\-full fontconfig \e
-    font\-dejavu font\-liberation
+    font\-dejavu font\-liberation biber python3 py3\-pygments librsvg
+.EE
+.RE
+.PP
+Alpine's TeX Live lacks the
+.B latexminted
+command that the
+.B minted
+package needs; link it into
+.I /usr/local/bin
+as root, or into
+.I ~/.local/bin
+without:
+.PP
+.RS
+.EX
+ln \-s /usr/share/texmf\-dist/scripts/minted/latexminted.py \e
+    /usr/local/bin/latexminted
 .EE
 .RE
 .SH EXAMPLES
