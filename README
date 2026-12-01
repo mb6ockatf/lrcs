@@ -35,6 +35,7 @@ Building and installing
 -----------------------
 
     make install
+    mkdir -p ~/.config/lrcs
     cp config.example ~/.config/lrcs/config
 
 "make install" installs into ~/.local; set PREFIX=/usr/local to
